@@ -1,0 +1,162 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Transform: AWS::Serverless-2016-10-31
+Description: >
+ Ejemplo de uso de StepFUnctions para recibir datos de una solicitud y llenar información en una tabla DynamoDB
+
+Parameters:
+  apiKeyValue:
+    Type: String
+    Description: My API Key
+    Default: "123ABC"
+
+Globals:
+  Function:
+    Timeout: 3
+
+    Environment:
+      Variables:
+        API_KEY: !Ref apiKeyValue
+Resources:
+  ##########################################################################
+  #   SQS Queue                                                            #
+  ##########################################################################
+  # Define the SQS queue
+  APISqsQueue:
+    Type: AWS::SQS::Queue
+    Properties:
+      QueueName: !Sub ${AWS::StackName}-sqs-queue
+      RedrivePolicy:
+        deadLetterTargetArn: !GetAtt SourceQueueDLQ.Arn
+        maxReceiveCount: 5
+
+  #DLQ for source
+  SourceQueueDLQ:
+    Type: AWS::SQS::Queue
+    Properties:
+      QueueName: !Sub ${AWS::StackName}-sqs-dlq-queue
+
+  ##########################################################################
+  #   Roles                                                               #
+  ##########################################################################
+  MyHttpApiRole:
+    Type: 'AWS::IAM::Role'
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: 2012-10-17
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service:
+                - apigateway.amazonaws.com
+            Action:
+              - 'sts:AssumeRole'
+      Policies:
+        - PolicyName: AllowSqsIntegration
+          PolicyDocument:
+            Version: 2012-10-17
+            Statement:
+              - Effect: Allow
+                Action:
+                  - 'sqs:SendMessage'
+                  - 'sqs:GetQueueUrl'
+                  - 'sqs:SendMessageBatch'
+                Resource: !GetAtt APISqsQueue.Arn
+              - Effect: Allow
+                Action:
+                  - 'logs:CreateLogGroup'
+                  - 'logs:CreateLogStream'
+                  - 'logs:DescribeLogGroups'
+                  - 'logs:DescribeLogStreams'
+                  - 'logs:PutLogEvents'
+                  - 'logs:GetLogEvents'
+                  - 'logs:FilterLogEvents'
+                Resource: !GetAtt MyHttpApiAccessLogs.Arn
+
+  ##########################################################################
+  #   Cloudwatch Logs                                                       #
+  ##########################################################################
+
+  MyHttpApiAccessLogs:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: MyHttpApi-Access-Logs
+      RetentionInDays: 1
+
+  ##########################################################################
+  #   HTTP API                                                             #
+  ##########################################################################
+  MyHttpApi:
+    Type: AWS::Serverless::HttpApi
+    Properties:
+      AccessLogSettings:
+        DestinationArn: !GetAtt MyHttpApiAccessLogs.Arn
+        Format: '{ "requestId":"$context.requestId", "ip": "$context.identity.sourceIp", "requestTime":"$context.requestTime", "httpMethod":"$context.httpMethod","routeKey":"$context.routeKey", "status":"$context.status","protocol":"$context.protocol", "responseLength":"$context.responseLength" }'
+      DefinitionBody:
+        'Fn::Transform':
+          Name: 'AWS::Include'
+          Parameters:
+            Location: 'api.yaml'
+
+  WeatherFunction:
+    Type: AWS::Serverless::Function # More info about Function Resource: https://github.com/awslabs/serverless-application-model/blob/master/versions/2016-10-31.md#awsserverlessfunction
+    Properties:
+      CodeUri: weather/
+      Handler: app.lambdaHandler
+      Runtime: nodejs24.x
+      Architectures:
+        - x86_64
+
+
+      Events:
+        MySQSEvent:
+          Type: SQS
+          Properties:
+            Queue: !GetAtt APISqsQueue.Arn
+            BatchSize: 1
+
+    Metadata: # Manage esbuild properties
+      BuildMethod: esbuild
+      BuildProperties:
+        Minify: true
+        Target: "es2020"
+        Sourcemap: true
+        EntryPoints: 
+        - app.ts
+
+  # DynamoDB Table that holds order information
+  RequestsTable:
+    Type: AWS::Serverless::SimpleTable
+    Properties:
+      TableName: !Sub ${AWS::StackName}-requests
+      PrimaryKey:
+        Name: Id
+        Type: String
+      ProvisionedThroughput:
+        ReadCapacityUnits: 1
+        WriteCapacityUnits: 1
+
+Outputs:
+  MyHttpApiEndpoint:
+    Description: "HTTP API endpoint"
+    Value: !Sub "https://${MyHttpApi}.execute-api.${AWS::Region}.${AWS::URLSuffix}"
+
+  WeatherFunction:
+    Description: "Weather Lambda Function ARN"
+    Value: "WeatherFunction"
+
+  APISqsQueueARN:
+    Description: SQS queue ARN
+    Value: !GetAtt APISqsQueue.Arn
+
+  APISqsQueueURL:
+    Description: SQS queue URL
+    Value: !Ref APISqsQueue
+
+  WeatherFunctionIamRole:
+    Description: "Implicit IAM Role created for Weather function"
+    Value: !GetAtt WeatherFunctionRole.Arn
+
+  RequestsOutputTable:
+    Description: "Arn of the table used for saving information"
+    Value:
+      Ref: RequestsTable
